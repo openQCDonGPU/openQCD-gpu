@@ -1,0 +1,59 @@
+
+[Run name]
+name         B450r000
+
+[Configurations]
+type         e
+cnfg_dir     cnfg
+block_dir
+local_dir
+nio_nodes    12
+nio_streams  8
+first        999
+last         999
+step         1
+
+[Lattice parameters]
+kappa        0.136890
+isw           1
+csw          1.915595
+
+
+[SAP]
+bs           6 4 4 4
+isolv        1
+nmr          4
+ncy          5
+
+[Deflation subspace]
+bs           6 4 4 4
+Ns           24
+
+[Deflation subspace generation]
+kappa        0.136890
+mu           0.0
+ninv         4
+nmr          4
+ncy          5
+
+[Deflation projection]
+nkv          16
+nmx          16
+res          0.01
+nmx_gcr      24
+res_gcr      0.1
+
+[GCR]
+mu           0.0
+eoflg        0
+nkv          16
+nmx          200
+istop        0
+res          1.0e-10
+[Boundary conditions]
+type           0
+theta        0.0 0.0 0.0
+phi          0.12 -0.56
+phi'         0.92 0.76
+cG           1.
+cF           1.

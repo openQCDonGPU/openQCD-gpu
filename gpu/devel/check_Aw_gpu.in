@@ -1,0 +1,36 @@
+[Lattice parameters]
+kappa        0.1280
+isw           1
+csw          1.2
+
+[SAP]
+bs           8 4 8 4
+isolv        1
+nmr          4
+ncy          5
+
+[Deflation subspace]
+bs           8 4 8 4
+Ns           10
+
+[Deflation subspace generation]
+kappa        0.1350
+mu           0.01
+ninv         5
+nmr          4
+ncy          5
+
+[Deflation projection]
+nkv          16
+nmx          64
+res          1.0e-2
+nmx_gcr      24
+res_gcr      1.0e-2
+
+[Boundary conditions]
+type           0
+theta        0.0 0.0 0.0
+phi          0.12 -0.56
+phi'         0.92 0.76
+cG           1.
+cF           1.

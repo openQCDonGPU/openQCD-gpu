@@ -1,0 +1,98 @@
+# File created using '.gitignore Generator' for Visual Studio Code: https://bit.ly/vscode-gig
+
+# Created by https://www.toptal.com/developers/gitignore/api/c
+# Edit at https://www.toptal.com/developers/gitignore?templates=c
+
+*.log
+
+### C ###
+# Prerequisites
+*.d
+
+# Object files
+*.o
+*.ko
+*.obj
+*.elf
+
+# Linker output
+*.ilk
+*.map
+*.exp
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Libraries
+*.lib
+*.a
+*.la
+*.lo
+
+# Shared objects (inc. Windows DLLs)
+*.dll
+*.so
+*.so.*
+*.dylib
+
+# Executables
+*.exe
+*.out
+*.app
+*.i*86
+*.x86_64
+*.hex
+
+# Debug files
+*.dSYM/
+*.su
+*.idb
+*.pdb
+
+# Kernel Module Compile Results
+*.mod*
+*.cmd
+.tmp_versions/
+modules.order
+Module.symvers
+Mkfile.old
+dkms.conf
+
+# execs
+
+check_dfl_modes
+check_Dw_bulk
+check_Dw
+check_sapgcr
+check_update_Awblk_gpu
+check_dfl_subspace
+check_set_Aw_gpu
+check_set_Awblk_gpu
+check_set_Awhat_gpu
+check_set_Awhop_gpu
+check_vfields
+check_set_Aw_gpu
+check_Aw_gpu
+check_dflsapgcr
+check_sap
+check_f0
+check_frc0
+time_Dops
+
+#Vim backup
+*~
+
+# End of https://www.toptal.com/developers/gitignore/api/c
+
+# Custom rules (everything added below won't be overriden by 'Generate .gitignore File' if you use 'Update' option)
+openQCD.code-workspace
+c_cpp_properties.json
+settings.json
+#Nvidia reports
+*.nsys-rep
+*.sqlite
+mpi-out.*
+
+#Tensor-core preserved backups (local only)
+.tc-preserved/

@@ -1,0 +1,907 @@
+/*******************************************************************************
+*
+* File blk_slv.hu
+*
+* based on openQCD2.4.2 Copyright (C) 2005-2023 Martin Luscher
+* Copyright (C) 2020-2025 Antonio Rago and Stefan Schaefer
+*
+* This software is distributed under the terms of the GNU General Public
+* License (GPL)
+*
+* CUDA block minimal-residual solvers for SAP blocks.
+*
+* template <int B0, int B1, int B2, int B3, int eoflg>
+* __global__ void blk_mres_gpu(float mu, int nmr, links_t dlinks, const pauli_field *__restrict__ dpauli, spinor_field *__restrict__ s0, spinor_field *__restrict__ s1, spinor_field *__restrict__ s2, spinor_field *__restrict__ psi)
+*     Applies nmr minimal-residual iterations to each full SAP block and adds
+*     the correction to psi.
+*
+* template <int B0, int B1, int B2, int B3, int eoflg>
+* __global__ void blk_mres_gpu_pp(float mu, int nmr, links_t dlinks, const pauli_field *__restrict__ dpauli, spinor_field *__restrict__ s0, spinor_field *__restrict__ s1, spinor_field *__restrict__ psi)
+*     Uses shared-memory temporary storage for the full SAP-block iteration.
+*
+* template <int B0, int B1, int B2, int B3, int eoflg>
+* __global__ void blk_mres_eo_gpu_pp(float mu, int nmr, links_t dlinks, pauli_field *__restrict__ dpauli, spinor_field *__restrict__ s0, spinor_field *__restrict__ s1, spinor_field *__restrict__ psi)
+*     Solves the even-odd preconditioned SAP block using a shared temporary.
+*
+* template <int B0, int B1, int B2, int B3, int eoflg>
+* __global__ void blk_mres_eo_gpu(float mu, int nmr, links_t dlinks, pauli_field *__restrict__ dpauli, spinor_field *__restrict__ s0, spinor_field *__restrict__ s1, spinor_field *__restrict__ s2, spinor_field *__restrict__ psi)
+*     Solves the even-odd preconditioned SAP block using the supplied s2 field.
+*
+*******************************************************************************/
+#ifndef BLK_SLV_HU
+#define BLK_SLV_HU
+#define _LOCALLOAD_BLKMRES
+#include <cuda_runtime.h>
+#include <math.h>
+#include "su3.h"
+#include "data_gpu.h"
+#include "sums_gpu.h"
+#include "global.h"
+#include "dirac_gpu.h"
+#include "gpu_geometry.cuh"
+#include "pauli.cuh"
+#include "hopping_site.cuh"
+#include "nthread_gpu.h"
+#include <cub/block/block_reduce.cuh>
+
+template <int B0, int B1, int B2, int B3, int eoflg>
+__global__ void blk_mres_gpu(float mu, int nmr, links_t dlinks, const pauli_field *__restrict__ dpauli,
+                             spinor_field *__restrict__ s0, spinor_field *__restrict__ s1, spinor_field *__restrict__ s2,
+                             spinor_field *__restrict__ psi) {
+    int ix, imr, sites[9];
+    complex_dble z, zm;
+    double r;
+    double3 f3, f3b;
+    unsigned dirs;
+    typedef cub::BlockReduce<double3, NTHREAD_SAP> BlockReduce3;
+    __shared__ typename BlockReduce3::TempStorage tmp_storage;
+    register spinor rs1, rs2;
+    register spin_t t;
+    su3 __align__(8) links[8];
+    pauli m;
+    __shared__ complex zs;
+    __shared__ float rs;
+
+    /* move pointers to selected block */
+
+    dpauli += blockIdx.y * B0 * B1 * B2 * B3;
+    s0 += blockIdx.y * B0 * B1 * B2 * B3;
+    s1 += blockIdx.y * B0 * B1 * B2 * B3;
+    s2 += blockIdx.y * B0 * B1 * B2 * B3;
+    psi += blockIdx.y * B0 * B1 * B2 * B3;
+
+    for (int k = 0; k < 8; k++) {
+        dlinks.u[k] += blockIdx.y * B0 * B1 * B2 * B3 / 2;
+    }
+
+    /* MRES iteration */
+
+    for (imr = 0; imr < nmr; imr++) {
+        /* s2=Dblk s1 */
+        /* first the diagonal part on the even sites */
+        for (ix = threadIdx.x; ix < B0 * B1 * B2 * B3 / 2; ix += blockDim.x) {
+            loadSpinor(ix, s1, &t.s);
+            loadPauli<0>(ix, dpauli, &m);
+            mul_pauli_gpu(mu, &m, t.w, t.w);
+            loadPauli<1>(ix, dpauli, &m);
+            mul_pauli_gpu(-mu, &m, t.w + 1, t.w + 1);
+            setSpinor(ix, s2, &t.s);
+
+            if (imr == 0) {
+                zeroSpinor(ix, s0);
+                zeroSpinor(ix + B0 * B1 * B2 * B3 / 2, s0);
+            }
+        }
+        __syncthreads();
+
+        r = 0;
+        z.re = 0;
+        z.im = 0;
+
+        /* Now pull-push on the odd sites */
+        for (ix = threadIdx.x; ix < B0 * B1 * B2 * B3 / 2; ix += blockDim.x) {
+            neighbor_blk_lex_eo<B0, B1, B2, B3, 1>(ix, sites, &dirs);
+
+            loadLinksSAP(sites[0] - B0 * B1 * B2 * B3 / 2, dlinks.u, links);
+
+            loadSpinor(sites[0], s1, &t.s);
+            rs1 = t.s;
+
+            if constexpr (eoflg == 1) {
+                loadPauli<0>(sites[0], dpauli, &m);
+                mul_pauli_gpu(0.0f, &m, t.w, t.w);
+                loadPauli<1>(sites[0], dpauli, &m);
+                mul_pauli_gpu(0.0f, &m, t.w + 1, t.w + 1);
+            } else {
+                loadPauli<0>(sites[0], dpauli, &m);
+                mul_pauli_gpu(mu, &m, t.w, t.w);
+                loadPauli<1>(sites[0], dpauli, &m);
+                mul_pauli_gpu(-mu, &m, t.w + 1, t.w + 1);
+            }
+
+            hopping_siteN2(dirs, sites, links, s1, rs2);
+
+            _vector_add_assign(rs2.c1, t.s.c1);
+            _vector_add_assign(rs2.c2, t.s.c2);
+            _vector_add_assign(rs2.c3, t.s.c3);
+            _vector_add_assign(rs2.c4, t.s.c4);
+
+            setSpinor(sites[0], s2, &rs2);
+
+            /* scalar products odd sites: r=(s2,s2) ; z=(s2,s1) */
+
+            r += _vector_prod_re(rs2.c1, rs2.c1) + _vector_prod_re(rs2.c2, rs2.c2) + _vector_prod_re(rs2.c3, rs2.c3) +
+                 _vector_prod_re(rs2.c4, rs2.c4);
+
+            z.re += _vector_prod_re(rs2.c1, rs1.c1) + _vector_prod_re(rs2.c2, rs1.c2) + _vector_prod_re(rs2.c3, rs1.c3) +
+                    _vector_prod_re(rs2.c4, rs1.c4);
+            z.im += _vector_prod_im(rs2.c1, rs1.c1) + _vector_prod_im(rs2.c2, rs1.c2) + _vector_prod_im(rs2.c3, rs1.c3) +
+                    _vector_prod_im(rs2.c4, rs1.c4);
+
+            hopping_site_pushN<VOLUME, -1>(dirs, sites + 1, links, rs1, s2);
+        }
+
+        __syncthreads();
+
+        /* scalar products even sites */
+        for (ix = threadIdx.x; ix < B0 * B1 * B2 * B3 / 2; ix += blockDim.x) {
+            neighbor_blk_lex_eo<B0, B1, B2, B3, 0>(ix, sites, &dirs);
+            loadSpinor(sites[0], s1, &rs1);
+            loadSpinor(sites[0], s2, &rs2);
+
+            r += _vector_prod_re(rs2.c1, rs2.c1) + _vector_prod_re(rs2.c2, rs2.c2) + _vector_prod_re(rs2.c3, rs2.c3) +
+                 _vector_prod_re(rs2.c4, rs2.c4);
+
+            z.re += _vector_prod_re(rs2.c1, rs1.c1) + _vector_prod_re(rs2.c2, rs1.c2) + _vector_prod_re(rs2.c3, rs1.c3) +
+                    _vector_prod_re(rs2.c4, rs1.c4);
+            z.im += _vector_prod_im(rs2.c1, rs1.c1) + _vector_prod_im(rs2.c2, rs1.c2) + _vector_prod_im(rs2.c3, rs1.c3) +
+                    _vector_prod_im(rs2.c4, rs1.c4);
+        }
+
+        f3 = make_double3(r, z.re, z.im);
+
+        __syncthreads();
+        f3b = BlockReduce3(tmp_storage).Reduce(f3, sum_d3());
+
+        if (threadIdx.x == 0) {
+            rs = f3b.x;
+            zs.re = f3b.y / rs;
+            zs.im = f3b.z / rs;
+        }
+
+        __syncthreads();
+
+        if (rs < 2 * FLT_MIN) {
+            for (ix = threadIdx.x; ix < B0 * B1 * B2 * B3; ix += blockDim.x) {
+                loadSpinor(ix, psi, &rs1);
+                loadSpinor(ix, s0, &rs2);
+                _vector_add_assign(rs1.c1, rs2.c1);
+                _vector_add_assign(rs1.c2, rs2.c2);
+                _vector_add_assign(rs1.c3, rs2.c3);
+                _vector_add_assign(rs1.c4, rs2.c4);
+                setSpinor(ix, psi, &rs1);
+            }
+            return;
+        }
+
+        z.re = zs.re;
+        z.im = zs.im;
+        zm.re = -z.re;
+        zm.im = -z.im;
+        for (ix = threadIdx.x; ix < B0 * B1 * B2 * B3; ix += blockDim.x) {
+            loadSpinor(ix, s0, &rs1);
+            loadSpinor(ix, s1, &rs2);
+            loadSpinor(ix, s2, &t.s);
+            _vector_mulc_assign(rs1.c1, z, rs2.c1);
+            _vector_mulc_assign(rs1.c2, z, rs2.c2);
+            _vector_mulc_assign(rs1.c3, z, rs2.c3);
+            _vector_mulc_assign(rs1.c4, z, rs2.c4);
+            setSpinor(ix, s0, &rs1);
+
+            _vector_mulc_assign(rs2.c1, zm, t.s.c1);
+            _vector_mulc_assign(rs2.c2, zm, t.s.c2);
+            _vector_mulc_assign(rs2.c3, zm, t.s.c3);
+            _vector_mulc_assign(rs2.c4, zm, t.s.c4);
+            setSpinor(ix, s1, &rs2);
+
+            if (imr == nmr - 1) {
+                loadSpinor(ix, psi, &rs2);
+
+                _vector_add_assign(rs2.c1, rs1.c1);
+                _vector_add_assign(rs2.c2, rs1.c2);
+                _vector_add_assign(rs2.c3, rs1.c3);
+                _vector_add_assign(rs2.c4, rs1.c4);
+                setSpinor(ix, psi, &rs2);
+            }
+        }
+
+        __syncthreads();
+    }
+}
+
+template <int B0, int B1, int B2, int B3, int eoflg>
+__global__ void blk_mres_gpu_pp(float mu, int nmr, links_t dlinks, const pauli_field *__restrict__ dpauli,
+                                spinor_field *__restrict__ s0, spinor_field *__restrict__ s1, spinor_field *__restrict__ psi) {
+    int ix, imr, sites[9];
+    complex_dble z, zm;
+    double r;
+    double3 f3, f3b;
+    unsigned dirs;
+    typedef cub::BlockReduce<double3, NTHREAD_SAP> BlockReduce3;
+    __shared__ typename BlockReduce3::TempStorage tmp_storage;
+    register spinor rs1, rs2;
+    register spin_t t;
+#ifndef _LOCALLOAD_BLKMRES
+    su3 __align__(8) links[8];
+#endif
+    pauli m;
+    __shared__ complex zs;
+    __shared__ float rs;
+    __shared__ spinor_field ss2[B0 * B1 * B2 * B3 * 12];
+
+    /* move pointers to selected block */
+
+    dpauli += blockIdx.y * B0 * B1 * B2 * B3;
+    s0 += blockIdx.y * B0 * B1 * B2 * B3;
+    s1 += blockIdx.y * B0 * B1 * B2 * B3;
+    psi += blockIdx.y * B0 * B1 * B2 * B3;
+
+    for (int k = 0; k < 8; k++) {
+        dlinks.u[k] += blockIdx.y * B0 * B1 * B2 * B3 / 2;
+    }
+
+    /* MRES iteration */
+
+    for (imr = 0; imr < nmr; imr++) {
+        /* s2=Dblk s1 */
+        /* first the diagonal part on the even sites */
+        for (ix = threadIdx.x; ix < B0 * B1 * B2 * B3 / 2; ix += blockDim.x) {
+            loadSpinor(ix, s1, &t.s);
+            loadPauli<0>(ix, dpauli, &m);
+            mul_pauli_gpu(mu, &m, t.w, t.w);
+            loadPauli<1>(ix, dpauli, &m);
+            mul_pauli_gpu(-mu, &m, t.w + 1, t.w + 1);
+            setSpinor<B0 * B1 * B2 * B3>(ix, ss2, &t.s);
+
+            if (imr == 0) {
+                zeroSpinor(ix, s0);
+                zeroSpinor(ix + B0 * B1 * B2 * B3 / 2, s0);
+            }
+        }
+        __syncthreads();
+
+        r = 0;
+        z.re = 0;
+        z.im = 0;
+
+        /* Now pull-push on the odd sites */
+        for (ix = threadIdx.x; ix < B0 * B1 * B2 * B3 / 2; ix += blockDim.x) {
+            neighbor_blk_lex_eo<B0, B1, B2, B3, 1>(ix, sites, &dirs);
+
+            loadSpinor(sites[0], s1, &t.s);
+            rs1 = t.s;
+
+            if constexpr (eoflg == 1) {
+                loadPauli<0>(sites[0], dpauli, &m);
+                mul_pauli_gpu(0.0f, &m, t.w, t.w);
+                loadPauli<1>(sites[0], dpauli, &m);
+                mul_pauli_gpu(0.0f, &m, t.w + 1, t.w + 1);
+            } else {
+                loadPauli<0>(sites[0], dpauli, &m);
+                mul_pauli_gpu(mu, &m, t.w, t.w);
+                loadPauli<1>(sites[0], dpauli, &m);
+                mul_pauli_gpu(-mu, &m, t.w + 1, t.w + 1);
+            }
+
+#ifndef _LOCALLOAD_BLKMRES
+            loadLinksSAP(sites[0] - B0 * B1 * B2 * B3 / 2, dlinks.u, links);
+            hopping_siteN2(dirs, sites, links, s1, rs2);
+#else
+            hopping_load_siteN2(dirs, sites, dlinks.u, s1, rs2);
+#endif
+            _vector_add_assign(rs2.c1, t.s.c1);
+            _vector_add_assign(rs2.c2, t.s.c2);
+            _vector_add_assign(rs2.c3, t.s.c3);
+            _vector_add_assign(rs2.c4, t.s.c4);
+
+            setSpinor<B0 * B1 * B2 * B3>(sites[0], ss2, &rs2);
+
+            /* scalar products odd sites: r=(s2,s2) ; z=(s2,s1) */
+
+            r += _vector_prod_re(rs2.c1, rs2.c1) + _vector_prod_re(rs2.c2, rs2.c2) + _vector_prod_re(rs2.c3, rs2.c3) +
+                 _vector_prod_re(rs2.c4, rs2.c4);
+
+            z.re += _vector_prod_re(rs2.c1, rs1.c1) + _vector_prod_re(rs2.c2, rs1.c2) + _vector_prod_re(rs2.c3, rs1.c3) +
+                    _vector_prod_re(rs2.c4, rs1.c4);
+            z.im += _vector_prod_im(rs2.c1, rs1.c1) + _vector_prod_im(rs2.c2, rs1.c2) + _vector_prod_im(rs2.c3, rs1.c3) +
+                    _vector_prod_im(rs2.c4, rs1.c4);
+#ifndef _LOCALLOAD_BLKMRES
+
+            hopping_site_pushN<B0 * B1 * B2 * B3, -1>(dirs, sites + 1, links, rs1, ss2);
+#else
+            hopping_site_load_pushN<B0 * B1 * B2 * B3, -1>(dirs, sites, dlinks.u, rs1, ss2);
+
+#endif
+        }
+
+        __syncthreads();
+
+        /* scalar products even sites */
+        for (ix = threadIdx.x; ix < B0 * B1 * B2 * B3 / 2; ix += blockDim.x) {
+            neighbor_blk_lex_eo<B0, B1, B2, B3, 0>(ix, sites, &dirs);
+            loadSpinor(sites[0], s1, &rs1);
+            loadSpinor<B0 * B1 * B2 * B3>(sites[0], ss2, &rs2);
+
+            r += _vector_prod_re(rs2.c1, rs2.c1) + _vector_prod_re(rs2.c2, rs2.c2) + _vector_prod_re(rs2.c3, rs2.c3) +
+                 _vector_prod_re(rs2.c4, rs2.c4);
+
+            z.re += _vector_prod_re(rs2.c1, rs1.c1) + _vector_prod_re(rs2.c2, rs1.c2) + _vector_prod_re(rs2.c3, rs1.c3) +
+                    _vector_prod_re(rs2.c4, rs1.c4);
+            z.im += _vector_prod_im(rs2.c1, rs1.c1) + _vector_prod_im(rs2.c2, rs1.c2) + _vector_prod_im(rs2.c3, rs1.c3) +
+                    _vector_prod_im(rs2.c4, rs1.c4);
+        }
+
+        f3 = make_double3(r, z.re, z.im);
+
+        __syncthreads();
+        f3b = BlockReduce3(tmp_storage).Reduce(f3, sum_d3());
+
+        if (threadIdx.x == 0) {
+            rs = f3b.x;
+            zs.re = f3b.y / rs;
+            zs.im = f3b.z / rs;
+        }
+
+        __syncthreads();
+
+        if (rs < 2 * FLT_MIN) {
+            for (ix = threadIdx.x; ix < B0 * B1 * B2 * B3; ix += blockDim.x) {
+                loadSpinor(ix, psi, &rs1);
+                loadSpinor(ix, s0, &rs2);
+                _vector_add_assign(rs1.c1, rs2.c1);
+                _vector_add_assign(rs1.c2, rs2.c2);
+                _vector_add_assign(rs1.c3, rs2.c3);
+                _vector_add_assign(rs1.c4, rs2.c4);
+                setSpinor(ix, psi, &rs1);
+            }
+            return;
+        }
+
+        z.re = zs.re;
+        z.im = zs.im;
+        zm.re = -z.re;
+        zm.im = -z.im;
+        for (ix = threadIdx.x; ix < B0 * B1 * B2 * B3; ix += blockDim.x) {
+            loadSpinor(ix, s0, &rs1);
+            loadSpinor(ix, s1, &rs2);
+            loadSpinor<B0 * B1 * B2 * B3>(ix, ss2, &t.s);
+            _vector_mulc_assign(rs1.c1, z, rs2.c1);
+            _vector_mulc_assign(rs1.c2, z, rs2.c2);
+            _vector_mulc_assign(rs1.c3, z, rs2.c3);
+            _vector_mulc_assign(rs1.c4, z, rs2.c4);
+            setSpinor(ix, s0, &rs1);
+
+            _vector_mulc_assign(rs2.c1, zm, t.s.c1);
+            _vector_mulc_assign(rs2.c2, zm, t.s.c2);
+            _vector_mulc_assign(rs2.c3, zm, t.s.c3);
+            _vector_mulc_assign(rs2.c4, zm, t.s.c4);
+            setSpinor(ix, s1, &rs2);
+
+            if (imr == nmr - 1) {
+                loadSpinor(ix, psi, &rs2);
+
+                _vector_add_assign(rs2.c1, rs1.c1);
+                _vector_add_assign(rs2.c2, rs1.c2);
+                _vector_add_assign(rs2.c3, rs1.c3);
+                _vector_add_assign(rs2.c4, rs1.c4);
+                setSpinor(ix, psi, &rs2);
+            }
+        }
+
+        __syncthreads();
+    }
+}
+
+template <int B0, int B1, int B2, int B3, int eoflg>
+__global__ void blk_mres_eo_gpu_pp(float mu, int nmr, links_t dlinks, pauli_field *__restrict__ dpauli,
+                                   spinor_field *__restrict__ s0, spinor_field *__restrict__ s1,
+                                   spinor_field *__restrict__ psi) {
+    int imr, sites[9];
+    unsigned dirs;
+    constexpr int vol = B0 * B1 * B2 * B3 / 2;
+    double r;
+    complex_dble z, zm;
+    double3 f3, f3b;
+    constexpr spinor ss0 = { { { 0.0 } } };
+    typedef cub::BlockReduce<double3, NTHREAD_SAP> BlockReduce3;
+    __shared__ typename BlockReduce3::TempStorage tmp_storage;
+    spin_t rs1, rs2;
+#ifndef _LOCALLOAD_BLKMRES
+    register su3 links[8];
+#endif
+    pauli m;
+    __shared__ complex zs;
+    __shared__ float rz;
+#if (SAPBS0 * SAPBS1 * SAPBS2 * SAPBS3 <= 512)
+    __shared__ spinor_field ss2[B0 * B1 * B2 * B3 * 6];
+#else
+    spinor_field ss2[B0 * B1 * B2 * B3 * 6];
+#endif
+
+    if (threadIdx.x >= vol) { return; }
+
+    /* go to the selected block */
+    dpauli += blockIdx.y * B0 * B1 * B2 * B3;
+    s0 += blockIdx.y * B0 * B1 * B2 * B3;
+    s1 += blockIdx.y * B0 * B1 * B2 * B3;
+    psi += blockIdx.y * B0 * B1 * B2 * B3;
+
+    for (int k = 0; k < 8; k++) {
+        dlinks.u[k] += blockIdx.y * B0 * B1 * B2 * B3 / 2;
+    }
+
+    /*s1=Doo^-1 s1*/
+    for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+        loadSpinor(ix + vol, s1, &rs1.s);
+        loadPauli<0>(ix + vol, dpauli, &m);
+        mul_pauli_gpu(0.0f, &m, rs1.w, rs2.w);
+        loadPauli<1>(ix + vol, dpauli, &m);
+        mul_pauli_gpu(0.0f, &m, rs1.w + 1, rs2.w + 1);
+
+        setSpinor(ix + vol, s1, &(rs2.s));
+    }
+
+    __syncthreads();
+
+    /*s1<- s1-Deo s1*/
+    for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+        setSpinor(ix, s0, &ss0);
+
+        neighbor_blk_lex_eo<B0, B1, B2, B3, 1>(ix, sites, &dirs);
+
+        loadSpinor(sites[0], s1, &rs1.s);
+#ifndef _LOCALLOAD_BLKMRES
+        loadLinksSAP(sites[0] - vol, dlinks.u, links);
+        hopping_site_pushN<VOLUME, +1>(dirs, sites + 1, links, rs1.s, s1);
+#else
+        hopping_site_load_pushN<VOLUME, +1>(dirs, sites, dlinks.u, rs1.s, s1);
+#endif
+    }
+
+    /* MRES iteration */
+    for (imr = 0; imr < nmr; imr++) {
+        __syncthreads();
+        /*****s2=Dwhat s1*****/
+
+        //#pragma unroll 1
+        for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+            loadSpinor(ix, s1, &rs1.s);
+
+            loadPauli<0>(ix, dpauli, &m);
+            mul_pauli_gpu(mu, &m, rs1.w, rs2.w);
+            loadPauli<1>(ix, dpauli, &m);
+            mul_pauli_gpu(-mu, &m, rs1.w + 1, rs2.w + 1);
+
+            setSpinor<B0 * B1 * B2 * B3 / 2>(ix, ss2, &rs2.s);
+        }
+        __syncthreads();
+
+        //#pragma unroll 1
+        for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+            neighbor_blk_lex_eo<B0, B1, B2, B3, 1>(ix, sites, &dirs);
+#ifndef _LOCALLOAD_BLKMRES
+            loadLinksSAP(sites[0] - vol, dlinks.u, links);
+            /*Doe*/
+            hopping_siteN2(dirs, sites, links, s1, rs2.s);
+#else
+            hopping_load_siteN2(dirs, sites, dlinks.u, s1, rs2.s);
+#endif
+            /*Doo^-1*/
+            loadPauli<0>(sites[0], dpauli, &m);
+            mul_pauli_gpu(0.0f, &m, rs2.w, rs1.w);
+            loadPauli<1>(sites[0], dpauli, &m);
+            mul_pauli_gpu(0.0f, &m, rs2.w + 1, rs1.w + 1);
+#ifndef _LOCALLOAD_BLKMRES
+            /*Deo s2*/
+            hopping_site_pushN<vol, +1>(dirs, sites + 1, links, rs1.s, ss2);
+#else
+            hopping_site_load_pushN<vol, +1>(dirs, sites, dlinks.u, rs1.s, ss2);
+#endif
+        }
+
+        __syncthreads();
+
+        r = 0.0;
+        z.re = z.im = 0.0;
+
+        //#pragma unroll 1
+        for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+            loadSpinor(ix, s1, &rs1.s);
+            loadSpinor<vol>(ix, ss2, &rs2.s);
+
+            r += _vector_prod_re(rs2.s.c1, rs2.s.c1) + _vector_prod_re(rs2.s.c2, rs2.s.c2) +
+                 _vector_prod_re(rs2.s.c3, rs2.s.c3) + _vector_prod_re(rs2.s.c4, rs2.s.c4);
+
+            z.re += _vector_prod_re(rs2.s.c1, rs1.s.c1) + _vector_prod_re(rs2.s.c2, rs1.s.c2) +
+                    _vector_prod_re(rs2.s.c3, rs1.s.c3) + _vector_prod_re(rs2.s.c4, rs1.s.c4);
+            z.im += _vector_prod_im(rs2.s.c1, rs1.s.c1) + _vector_prod_im(rs2.s.c2, rs1.s.c2) +
+                    _vector_prod_im(rs2.s.c3, rs1.s.c3) + _vector_prod_im(rs2.s.c4, rs1.s.c4);
+        }
+
+        __syncthreads();
+
+        f3 = make_double3(r, z.re, z.im);
+        f3b = BlockReduce3(tmp_storage).Reduce(f3, sum_d3());
+
+        if (threadIdx.x == 0) {
+            r = f3b.x;
+            zs.re = f3b.y / r;
+            zs.im = f3b.z / r;
+            rz = r;
+        }
+        __syncthreads();
+        r = rz;
+
+        if (r < 2 * FLT_MIN) { break; }
+
+        z.re = zs.re;
+        z.im = zs.im;
+        zm.re = -z.re;
+        zm.im = -z.im;
+        for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+            loadSpinor(ix, s1, &rs1.s);
+            loadSpinor(ix, s0, &rs2.s);
+            _vector_mulc_assign(rs2.s.c1, z, rs1.s.c1);
+            _vector_mulc_assign(rs2.s.c2, z, rs1.s.c2);
+            _vector_mulc_assign(rs2.s.c3, z, rs1.s.c3);
+            _vector_mulc_assign(rs2.s.c4, z, rs1.s.c4);
+            setSpinor(ix, s0, &rs2.s);
+            loadSpinor<vol>(ix, ss2, &rs1.s);
+            loadSpinor(ix, s1, &rs2.s);
+            _vector_mulc_assign(rs2.s.c1, zm, rs1.s.c1);
+            _vector_mulc_assign(rs2.s.c2, zm, rs1.s.c2);
+            _vector_mulc_assign(rs2.s.c3, zm, rs1.s.c3);
+            _vector_mulc_assign(rs2.s.c4, zm, rs1.s.c4);
+            setSpinor(ix, s1, &rs2.s);
+        }
+    }
+    __syncthreads();
+
+    /*Doo^-1 Doe s0*/
+    for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+        neighbor_blk_lex_eo<B0, B1, B2, B3, 1>(ix, sites, &dirs);
+#ifndef _LOCALLOAD_BLKMRES
+        loadLinksSAP(sites[0] - vol, dlinks.u, links);
+
+        hopping_siteN2(dirs, sites, links, s0, rs2.s);
+#else
+        hopping_load_siteN2(dirs, sites, dlinks.u, s0, rs2.s);
+#endif
+        loadPauli<0>(sites[0], dpauli, &m);
+        mul_pauli_gpu(0.0f, &m, rs2.w, rs1.w);
+        loadPauli<1>(sites[0], dpauli, &m);
+        mul_pauli_gpu(0.0f, &m, rs2.w + 1, rs1.w + 1);
+
+        setSpinor(sites[0], s0, &rs1.s);
+    }
+
+    __syncthreads();
+
+    if constexpr (eoflg == 1) {
+        for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+            loadSpinor(ix, psi, &rs1.s);
+            loadSpinor(ix, s0, &rs2.s);
+            _vector_add_assign(rs1.s.c1, rs2.s.c1);
+            _vector_add_assign(rs1.s.c2, rs2.s.c2);
+            _vector_add_assign(rs1.s.c3, rs2.s.c3);
+            _vector_add_assign(rs1.s.c4, rs2.s.c4);
+            setSpinor(ix, psi, &rs1.s);
+
+            spinor t1, t0;
+            loadSpinor(ix + vol, s1, &t1);
+            loadSpinor(ix + vol, s0, &t0);
+
+            _vector_sub(t0.c1, t1.c1, t0.c1);
+            _vector_sub(t0.c2, t1.c2, t0.c2);
+            _vector_sub(t0.c3, t1.c3, t0.c3);
+            _vector_sub(t0.c4, t1.c4, t0.c4);
+
+            setSpinor(ix + vol, s0, &t0);
+
+            loadSpinor(ix + vol, psi, &t1);
+            _vector_add_assign(t1.c1, t0.c1);
+            _vector_add_assign(t1.c2, t0.c2);
+            _vector_add_assign(t1.c3, t0.c3);
+            _vector_add_assign(t1.c4, t0.c4);
+            setSpinor(ix + vol, psi, &t1);
+
+            zeroSpinor(ix + vol, s1);
+        }
+    } else {
+        for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+            spinor tp, t0, t1;
+            loadSpinor(ix, psi, &tp);
+            loadSpinor(ix, s0, &t0);
+            _vector_add_assign(tp.c1, t0.c1);
+            _vector_add_assign(tp.c2, t0.c2);
+            _vector_add_assign(tp.c3, t0.c3);
+            _vector_add_assign(tp.c4, t0.c4);
+            setSpinor(ix, psi, &tp);
+
+            loadSpinor(ix + vol, s0, &t0);
+            loadSpinor(ix + vol, s1, &t1);
+            _vector_sub(rs1.s.c1, t1.c1, t0.c1);
+            _vector_sub(rs1.s.c2, t1.c2, t0.c2);
+            _vector_sub(rs1.s.c3, t1.c3, t0.c3);
+            _vector_sub(rs1.s.c4, t1.c4, t0.c4);
+
+            setSpinor(ix + vol, s0, &rs1.s);
+
+            loadSpinor(ix + vol, psi, &tp);
+            _vector_add_assign(tp.c1, rs1.s.c1);
+            _vector_add_assign(tp.c2, rs1.s.c2);
+            _vector_add_assign(tp.c3, rs1.s.c3);
+            _vector_add_assign(tp.c4, rs1.s.c4);
+            setSpinor(ix + vol, psi, &tp);
+
+            _vector_imul(t1.c1, -mu, rs1.s.c1);
+            _vector_imul(t1.c2, -mu, rs1.s.c2);
+            _vector_imul(t1.c3, mu, rs1.s.c3);
+            _vector_imul(t1.c4, mu, rs1.s.c4);
+            setSpinor(ix + vol, s1, &t1);
+        }
+    }
+}
+
+template <int B0, int B1, int B2, int B3, int eoflg>
+__global__ void blk_mres_eo_gpu(float mu, int nmr, links_t dlinks, pauli_field *__restrict__ dpauli,
+                                spinor_field *__restrict__ s0, spinor_field *__restrict__ s1, spinor_field *__restrict__ s2,
+                                spinor_field *__restrict__ psi) {
+    int imr, sites[9];
+    unsigned dirs;
+    constexpr int vol = B0 * B1 * B2 * B3 / 2;
+    double r;
+    complex_dble z, zm;
+    double3 f3, f3b;
+    constexpr spinor ss0 = { { { 0.0 } } };
+    typedef cub::BlockReduce<double3, NTHREAD_SAP> BlockReduce3;
+    __shared__ typename BlockReduce3::TempStorage tmp_storage;
+    spin_t rs1, rs2;
+#ifndef _LOCALLOAD_BLKMRES
+    register su3 links[8];
+#endif
+    pauli m;
+    __shared__ complex zs;
+    __shared__ float rz;
+
+    if (threadIdx.x >= vol) { return; }
+
+    /* go to the selected block */
+    dpauli += blockIdx.y * B0 * B1 * B2 * B3;
+    s0 += blockIdx.y * B0 * B1 * B2 * B3;
+    s1 += blockIdx.y * B0 * B1 * B2 * B3;
+    s2 += 12 * blockIdx.y * B0 * B1 * B2 * B3;
+    psi += blockIdx.y * B0 * B1 * B2 * B3;
+
+    for (int k = 0; k < 8; k++) {
+        dlinks.u[k] += blockIdx.y * B0 * B1 * B2 * B3 / 2;
+    }
+
+    /*s1=Doo^-1 s1*/
+    for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+        loadSpinor(ix + vol, s1, &rs1.s);
+        loadPauli<0>(ix + vol, dpauli, &m);
+        mul_pauli_gpu(0.0f, &m, rs1.w, rs2.w);
+        loadPauli<1>(ix + vol, dpauli, &m);
+        mul_pauli_gpu(0.0f, &m, rs1.w + 1, rs2.w + 1);
+
+        setSpinor(ix + vol, s1, &(rs2.s));
+    }
+
+    __syncthreads();
+
+    /*s1<- s1-Deo s1*/
+    for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+        setSpinor(ix, s0, &ss0);
+
+        neighbor_blk_lex_eo<B0, B1, B2, B3, 1>(ix, sites, &dirs);
+
+        loadSpinor(sites[0], s1, &rs1.s);
+#ifndef _LOCALLOAD_BLKMRES
+        loadLinksSAP(sites[0] - vol, dlinks.u, links);
+
+        hopping_site_pushN<VOLUME, +1>(dirs, sites + 1, links, rs1.s, s1);
+#else
+        hopping_site_load_pushN<VOLUME, +1>(dirs, sites, dlinks.u, rs1.s, s1);
+#endif
+    }
+
+    /* MRES iteration */
+    for (imr = 0; imr < nmr; imr++) {
+        __syncthreads();
+        /*****s2=Dwhat s1*****/
+
+        for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+            loadSpinor(ix, s1, &rs1.s);
+
+            loadPauli<0>(ix, dpauli, &m);
+            mul_pauli_gpu(mu, &m, rs1.w, rs2.w);
+            loadPauli<1>(ix, dpauli, &m);
+            mul_pauli_gpu(-mu, &m, rs1.w + 1, rs2.w + 1);
+
+            setSpinor<B0 * B1 * B2 * B3 / 2>(ix, s2, &rs2.s);
+        }
+        __syncthreads();
+
+        for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+            neighbor_blk_lex_eo<B0, B1, B2, B3, 1>(ix, sites, &dirs);
+#ifndef _LOCALLOAD_BLKMRES
+
+            loadLinksSAP(sites[0] - vol, dlinks.u, links);
+
+            /*Doe*/
+            hopping_siteN2(dirs, sites, links, s1, rs2.s);
+
+#else
+            hopping_load_siteN2(dirs, sites, dlinks.u, s1, rs2.s);
+#endif
+            /*Doo^-1*/
+            loadPauli<0>(sites[0], dpauli, &m);
+            mul_pauli_gpu(0.0f, &m, rs2.w, rs1.w);
+            loadPauli<1>(sites[0], dpauli, &m);
+            mul_pauli_gpu(0.0f, &m, rs2.w + 1, rs1.w + 1);
+
+/*Deo s2*/
+#ifndef _LOCALLOAD_BLKMRES
+            hopping_site_pushN<vol, +1>(dirs, sites + 1, links, rs1.s, s2);
+#else
+            hopping_site_load_pushN<vol, +1>(dirs, sites, dlinks.u, rs1.s, s2);
+#endif
+        }
+
+        __syncthreads();
+
+        r = 0.0;
+        z.re = z.im = 0.0;
+
+        for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+            loadSpinor(ix, s1, &rs1.s);
+            loadSpinor<vol>(ix, s2, &rs2.s);
+
+            r += _vector_prod_re(rs2.s.c1, rs2.s.c1) + _vector_prod_re(rs2.s.c2, rs2.s.c2) +
+                 _vector_prod_re(rs2.s.c3, rs2.s.c3) + _vector_prod_re(rs2.s.c4, rs2.s.c4);
+
+            z.re += _vector_prod_re(rs2.s.c1, rs1.s.c1) + _vector_prod_re(rs2.s.c2, rs1.s.c2) +
+                    _vector_prod_re(rs2.s.c3, rs1.s.c3) + _vector_prod_re(rs2.s.c4, rs1.s.c4);
+            z.im += _vector_prod_im(rs2.s.c1, rs1.s.c1) + _vector_prod_im(rs2.s.c2, rs1.s.c2) +
+                    _vector_prod_im(rs2.s.c3, rs1.s.c3) + _vector_prod_im(rs2.s.c4, rs1.s.c4);
+        }
+
+        __syncthreads();
+
+        f3 = make_double3(r, z.re, z.im);
+        f3b = BlockReduce3(tmp_storage).Reduce(f3, sum_d3());
+
+        if (threadIdx.x == 0) {
+            r = f3b.x;
+            zs.re = f3b.y / r;
+            zs.im = f3b.z / r;
+            rz = r;
+        }
+        __syncthreads();
+        r = rz;
+
+        if (r < 2 * FLT_MIN) { break; }
+
+        z.re = zs.re;
+        z.im = zs.im;
+        zm.re = -z.re;
+        zm.im = -z.im;
+        for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+            loadSpinor(ix, s1, &rs1.s);
+            loadSpinor(ix, s0, &rs2.s);
+            _vector_mulc_assign(rs2.s.c1, z, rs1.s.c1);
+            _vector_mulc_assign(rs2.s.c2, z, rs1.s.c2);
+            _vector_mulc_assign(rs2.s.c3, z, rs1.s.c3);
+            _vector_mulc_assign(rs2.s.c4, z, rs1.s.c4);
+            setSpinor(ix, s0, &rs2.s);
+            loadSpinor<vol>(ix, s2, &rs1.s);
+            loadSpinor(ix, s1, &rs2.s);
+            _vector_mulc_assign(rs2.s.c1, zm, rs1.s.c1);
+            _vector_mulc_assign(rs2.s.c2, zm, rs1.s.c2);
+            _vector_mulc_assign(rs2.s.c3, zm, rs1.s.c3);
+            _vector_mulc_assign(rs2.s.c4, zm, rs1.s.c4);
+            setSpinor(ix, s1, &rs2.s);
+        }
+    }
+    __syncthreads();
+
+    /*Doo^-1 Doe s0*/
+    for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+        neighbor_blk_lex_eo<B0, B1, B2, B3, 1>(ix, sites, &dirs);
+#ifndef _LOCALLOAD_BLKMRES
+
+        loadLinksSAP(sites[0] - vol, dlinks.u, links);
+
+        hopping_siteN2(dirs, sites, links, s0, rs2.s);
+#else
+        hopping_load_siteN2(dirs, sites, dlinks.u, s0, rs2.s);
+#endif
+
+        loadPauli<0>(sites[0], dpauli, &m);
+        mul_pauli_gpu(0.0f, &m, rs2.w, rs1.w);
+        loadPauli<1>(sites[0], dpauli, &m);
+        mul_pauli_gpu(0.0f, &m, rs2.w + 1, rs1.w + 1);
+
+        setSpinor(sites[0], s0, &rs1.s);
+    }
+
+    __syncthreads();
+
+    if constexpr (eoflg == 1) {
+        for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+            loadSpinor(ix, psi, &rs1.s);
+            loadSpinor(ix, s0, &rs2.s);
+            _vector_add_assign(rs1.s.c1, rs2.s.c1);
+            _vector_add_assign(rs1.s.c2, rs2.s.c2);
+            _vector_add_assign(rs1.s.c3, rs2.s.c3);
+            _vector_add_assign(rs1.s.c4, rs2.s.c4);
+            setSpinor(ix, psi, &rs1.s);
+
+            spinor t1, t0;
+            loadSpinor(ix + vol, s1, &t1);
+            loadSpinor(ix + vol, s0, &t0);
+
+            _vector_sub(t0.c1, t1.c1, t0.c1);
+            _vector_sub(t0.c2, t1.c2, t0.c2);
+            _vector_sub(t0.c3, t1.c3, t0.c3);
+            _vector_sub(t0.c4, t1.c4, t0.c4);
+
+            setSpinor(ix + vol, s0, &t0);
+
+            loadSpinor(ix + vol, psi, &t1);
+            _vector_add_assign(t1.c1, t0.c1);
+            _vector_add_assign(t1.c2, t0.c2);
+            _vector_add_assign(t1.c3, t0.c3);
+            _vector_add_assign(t1.c4, t0.c4);
+            setSpinor(ix + vol, psi, &t1);
+
+            zeroSpinor(ix + vol, s1);
+        }
+    } else {
+        for (int ix = threadIdx.x; ix < vol; ix += blockDim.x) {
+            spinor tp, t0, t1;
+            loadSpinor(ix, psi, &tp);
+            loadSpinor(ix, s0, &t0);
+            _vector_add_assign(tp.c1, t0.c1);
+            _vector_add_assign(tp.c2, t0.c2);
+            _vector_add_assign(tp.c3, t0.c3);
+            _vector_add_assign(tp.c4, t0.c4);
+            setSpinor(ix, psi, &tp);
+
+            loadSpinor(ix + vol, s0, &t0);
+            loadSpinor(ix + vol, s1, &t1);
+            _vector_sub(rs1.s.c1, t1.c1, t0.c1);
+            _vector_sub(rs1.s.c2, t1.c2, t0.c2);
+            _vector_sub(rs1.s.c3, t1.c3, t0.c3);
+            _vector_sub(rs1.s.c4, t1.c4, t0.c4);
+
+            setSpinor(ix + vol, s0, &rs1.s);
+
+            loadSpinor(ix + vol, psi, &tp);
+            _vector_add_assign(tp.c1, rs1.s.c1);
+            _vector_add_assign(tp.c2, rs1.s.c2);
+            _vector_add_assign(tp.c3, rs1.s.c3);
+            _vector_add_assign(tp.c4, rs1.s.c4);
+            setSpinor(ix + vol, psi, &tp);
+
+            _vector_imul(t1.c1, -mu, rs1.s.c1);
+            _vector_imul(t1.c2, -mu, rs1.s.c2);
+            _vector_imul(t1.c3, mu, rs1.s.c3);
+            _vector_imul(t1.c4, mu, rs1.s.c4);
+            setSpinor(ix + vol, s1, &t1);
+        }
+    }
+}
+
+#endif

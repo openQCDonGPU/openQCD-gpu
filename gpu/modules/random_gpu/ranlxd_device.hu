@@ -1,0 +1,43 @@
+/*******************************************************************************
+*
+* File ranlxd_device.hu
+*
+* based on openQCD2.4.2 Copyright (C) 2005-2023 Martin Luscher
+* Copyright (C) 2020-2025 Antonio Rago and Stefan Schaefer
+*
+* This software is distributed under the terms of the GNU General Public
+* License (GPL)
+*
+* Device generation of RANLUX double-precision random numbers.
+*
+* __forceinline__ __device__ void ranlxd_device(double *r, int n, int *is_all, double *rd, rlx_state_t *state)
+*     Fills r with n double-precision RANLUX values, updating state, its
+*     cached conversion buffer rd, and the two indices in is_all.
+*
+*******************************************************************************/
+#ifndef RANLXD_DEVICE_HU
+#define RANLXD_DEVICE_HU
+#include "random_gpu.h"
+#include "ranlux_common_gpu.hu"
+
+__forceinline__ __device__ void ranlxd_device(double *r, int n, int *is_all, double *rd, rlx_state_t *state) {
+    int is, is_old;
+
+    is = is_all[0];
+    is_old = is_all[1];
+    for (int k = 0; k < n; k++) {
+        is = (is + 1) % 48;
+
+        if (is == is_old) {
+            rlx_update_gpu(state);
+            rlx_convertd_gpu(state, rd);
+            is = 4 * (*state).ir;
+            is_old = is;
+        }
+        r[k] = rd[is];
+    }
+
+    is_all[0] = is;
+    is_all[1] = is_old;
+}
+#endif

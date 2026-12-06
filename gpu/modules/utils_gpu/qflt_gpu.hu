@@ -1,0 +1,68 @@
+/*******************************************************************************
+*
+* File qflt_gpu.hu
+*
+* based on openQCD2.4.2 Copyright (C) 2005-2023 Martin Luscher
+* Copyright (C) 2020-2025 Antonio Rago and Stefan Schaefer
+*
+* This software is distributed under the terms of the GNU General Public
+* License (GPL)
+*
+* Helper routines for the accumulation and addition of quad precision numbers.
+*
+* __device__ __host__ __forceinline__ void add_qflt_gpu(const double *qu, const double *qv, double *qr)
+*     Adds the two-term quad-precision values qu and qv and stores the
+*     normalized result in qr. qr may alias either input.
+*
+* __device__ __host__ __forceinline__ void acc_qflt_gpu(double u, double *qr)
+*     Accumulates the double-precision value u into the two-term
+*     quad-precision value qr.
+********************************************************************************/
+
+#ifndef QFLT_GPU_H
+#define QFLT_GPU_H
+
+__device__ __host__ __forceinline__ void add_qflt_gpu(const double *qu, const double *qv, double *qr) {
+    double a, b, up, vp;
+    double c, d, rp, sp;
+    double e, f, w;
+
+    a = qu[0] + qv[0];
+    c = qu[1] + qv[1];
+
+    up = a - qv[0];
+    rp = c - qv[1];
+    vp = a - up;
+    sp = c - rp;
+
+    b = (qu[0] - up) + (qv[0] - vp);
+    d = (qu[1] - rp) + (qv[1] - sp);
+
+    b += c;
+    e = a + b;
+    f = b - (e - a);
+
+    f += d;
+    w = e + f;
+
+    qr[0] = w;
+    qr[1] = f - (w - e);
+}
+
+__device__ __host__ __forceinline__ void acc_qflt_gpu(double u, double *qr) {
+    double a, b, qp, up;
+    double c, d;
+
+    a = qr[0] + u;
+    qp = a - u;
+    up = a - qp;
+    b = (qr[0] - qp) + (u - up);
+
+    c = qr[1] + b;
+    d = a + c;
+
+    qr[0] = d;
+    qr[1] = c - (d - a);
+}
+
+#endif

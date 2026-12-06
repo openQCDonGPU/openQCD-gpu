@@ -1,0 +1,43 @@
+/*******************************************************************************
+*
+* File random_gpu.hu
+*
+* based on openQCD2.4.2 Copyright (C) 2005-2023 Martin Luscher
+* Copyright (C) 2020-2025 Antonio Rago and Stefan Schaefer
+*
+* This software is distributed under the terms of the GNU General Public
+* License (GPL)
+*
+* Device transfers between one RANLUX state record and the state-field slot k.
+*
+* static __device__ void set_state(int k, rlx_state_field s, rlx_state_t *r)
+*     Stores r in slot k of the structure-of-arrays state field s.
+*
+* static __device__ void get_state(int k, rlx_state_field s, rlx_state_t *r)
+*     Restores r from slot k of the structure-of-arrays state field s.
+*
+*******************************************************************************/
+#ifndef GPU_GEOMETRY_HU
+#define GPU_GEOMETRY_HU
+
+static __device__ void set_state(int k, rlx_state_field s, rlx_state_t *r) {
+    s.ir[k] = (*r).ir;
+    s.pr[k] = (*r).pr;
+    for (int i = 0; i < 14; i++) {
+        for (int j = 0; j < 4; j++) {
+            s.state[NRANLUX * (4 * i + j) + k] = (*r).state[i][j];
+        }
+    }
+}
+
+static __device__ void get_state(int k, rlx_state_field s, rlx_state_t *r) {
+    (*r).ir = s.ir[k];
+    (*r).pr = s.pr[k];
+    for (int i = 0; i < 14; i++) {
+        for (int j = 0; j < 4; j++) {
+            (*r).state[i][j] = s.state[NRANLUX * (4 * i + j) + k];
+        }
+    }
+}
+
+#endif

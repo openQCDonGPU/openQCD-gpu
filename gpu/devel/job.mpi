@@ -1,0 +1,97 @@
+#!/bin/sh
+#SBATCH --account=hkf9
+#SBATCH --nodes=16
+#SBATCH --ntasks-per-node=4
+#SBATCH --cpus-per-task=8
+#SBATCH --output=mpi-out.%j
+#SBATCH --error=mpi-err.%j
+#SBATCH --time=02:00:00
+#SBATCH --mail-user=rago@sdu.dk
+#SBATCH --mail-type=END
+#SBATCH --gres=gpu:4 --partition=booster
+##SBATCH --disable-dcgm
+
+# ---------------------------------------------------------------------------
+# Profiling control.
+#   RUN_NCU   : 1 = run the Nsight Compute  pass, 0 = skip it
+#   RUN_NSYS  : 1 = run the Nsight Systems  pass, 0 = skip it
+#   RUN_PLAIN : 1 = run the un-profiled (timing) pass, 0 = skip it
+# ---------------------------------------------------------------------------
+RUN_NCU=1
+RUN_NSYS=1
+RUN_PLAIN=1
+
+
+export CUDA_VISIBLE_DEVICES="0,1,2,3"
+#export UCX_NET_DEVICES=mlx5_0:1
+source ../main/export_juwels_booster_2026
+module load Nsight-Compute
+module load Nsight-Systems
+nvidia-smi topo -m
+nvidia-smi nvlink -s
+export UCX_RNDV_THRESH=4096
+export UCX_RNDV_SCHEME=get_zcopy 
+
+#srun -N2 -n2 --ntasks-per-node=1 ./pingpong
+
+# inter-node IB floor (the dominant path):
+#UCX_PROTO_INFO=y srun -N2 -n2 --ntasks-per-node=1 ./pingpong 2>&1 | tail -20
+# production-scale, all pairs concurrent (captures NIC contention):
+#srun -N$SLURM_NNODES --ntasks-per-node=$SLURM_NTASKS_PER_NODE ./pingpong
+
+#ucx_info -c -a
+#checks=( check_Dw check_Dw_bulk check_dfl_subspace check_set_Aw_gpu check_vfields check_set_Awhop_gpu check_set_Awblk_gpu check_update_Awblk_gpu check_set_Awhat_gpu check_Aw_gpu check_dfl_modes check_sap check_f0 check_frc0 )
+#checks=( check_dflsapgcr_384x64x64x64_TNB_DA_S3 check_dflsapgcr_384x64x64x64_TNB_DA_SE check_dflsapgcr_384x64x64x64_TNB_DA check_dflsapgcr_384x64x64x64_DA_S3_NB check_dflsapgcr_384x64x64x64_DA_SE_NB check_dflsapgcr_384x64x64x64_DA_NB check_dflsapgcr_384x64x64x64_TNB_S3 check_dflsapgcr_384x64x64x64_TNB_SE check_dflsapgcr_384x64x64x64_TNB check_dflsapgcr_384x64x64x64_S3_NB check_dflsapgcr_384x64x64x64_SE_NB check_dflsapgcr_384x64x64x64_NB )
+#checks=( check_dflsapgcr_192x64x64x64_DA_NB     check_dflsapgcr_192x64x64x64_DA_SE_NB  check_dflsapgcr_192x64x64x64_S3_NB  check_dflsapgcr_192x64x64x64_TNB     check_dflsapgcr_192x64x64x64_TNB_DA_S3  check_dflsapgcr_192x64x64x64_TNB_S3 check_dflsapgcr_192x64x64x64_DA_S3_NB  check_dflsapgcr_192x64x64x64_NB        check_dflsapgcr_192x64x64x64_SE_NB  check_dflsapgcr_192x64x64x64_TNB_DA  check_dflsapgcr_192x64x64x64_TNB_DA_SE  check_dflsapgcr_192x64x64x64_TNB_SE )
+checks=( check_dflsapgcr )
+#checks=( check_dfl_modes_gpu )
+#checks=( check_sap )
+
+echo "Profiling passes: RUN_NCU=$RUN_NCU RUN_NSYS=$RUN_NSYS RUN_PLAIN=$RUN_PLAIN"
+
+export MPIRUNTEST="srun --nodes=$SLURM_NNODES --ntasks-per-node=$SLURM_NTASKS_PER_NODE --cpus-per-task=$SLURM_CPUS_PER_TASK --cpu-bind=threads --threads-per-core=1 "
+
+for check in ${checks[*]};
+do
+  while true; do
+    rnd=$RANDOM
+    dir="RES/RES_${rnd}"
+    if [ ! -d "$dir" ]; then
+        echo "Using directory: $dir"
+        break
+    fi
+  done
+  mkdir "$dir"
+  grep Makefile -e "^CC_EXTRA_FLAGS" > ${dir}/compileflags.txt
+
+  # --- Nsight Compute pass ---
+  if [ "$RUN_NCU" -eq 1 ]; then
+    PROFILER=ncu
+    $MPIRUNTEST ./${PROFILER}.sh -o ${PROFILER}_${check}_${rnd} ./$check -i $check.in
+    wait
+    mv ${check}.log $dir/${check}_${PROFILER}_${rnd}.log
+    mv ${PROFILER}_${check}_${rnd}* $dir
+    wait
+  fi
+
+  # --- Nsight Systems pass ---
+  if [ "$RUN_NSYS" -eq 1 ]; then
+    PROFILER=nsys
+    $MPIRUNTEST ./${PROFILER}.sh -o ${PROFILER}_${check}_${rnd} ./$check -i $check.in
+    wait
+    mv ${check}.log $dir/${check}_${PROFILER}_${rnd}.log
+    mv ${PROFILER}_${check}_${rnd}* $dir
+    wait
+  fi
+
+  # --- Un-profiled (timing) pass ---
+  if [ "$RUN_PLAIN" -eq 1 ]; then
+    $MPIRUNTEST ./$check -i ./$check.in
+    wait
+    mv ${check}.log $dir/${check}_${rnd}.log
+  fi
+
+  cp mpi-*.$SLURM_JOB_ID $dir
+  cp $check.in $dir
+  wait
+done

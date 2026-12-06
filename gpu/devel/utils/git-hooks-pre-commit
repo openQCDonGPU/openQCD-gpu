@@ -1,0 +1,152 @@
+#!/usr/bin/env perl
+# Check maintained openQCD GPU source formatting without rewriting files.
+# CPU-reference and vendored third-party files are outside this check.
+# The formatter must be an available clang-format executable.
+# No solver, GPU kernel, field transfer or MPI operation is performed.
+#
+# sub capture_command {
+#   Run the supplied argument vector without a shell and return stdout.
+#   A missing command or nonzero child status is an error, never a clean check.
+# sub git_names {
+#   Return NUL-delimited Git paths for the selected tracked-file mode, using
+#   the repository root held in rootdir. No index or working file is changed.
+# sub normalized_path {
+#   Resolve an existing path and return its repository-relative name; return
+#   undef outside the repository or for a missing/non-regular file.
+# sub maintained_path {
+#   Select GPU C/C++/CUDA sources, headers and optional .tmpl files. Its input
+#   is a repository-relative name.
+
+use strict;
+use warnings;
+use v5.14;
+use Cwd qw(abs_path);
+use File::Spec;
+use Getopt::Long qw(GetOptions HelpMessage);
+
+my ($diff, $all, $index, $list) = (0, 0, 0, 0);
+GetOptions(
+    'diff!' => \$diff,
+    'all!' => \$all,
+    'index!' => \$index,
+    'list' => \$list,
+    'help' => sub { HelpMessage(0) },
+) or HelpMessage(2);
+die "Select only one of --all, --diff or --index.\n" if $diff + $all + $index > 1;
+die "Do not combine a Git selection mode with explicit paths.\n"
+    if @ARGV && ($diff || $all || $index);
+$index = 1 unless @ARGV || $diff || $all || $index;
+
+my $rootdir = capture_command('git', 'rev-parse', '--show-toplevel');
+chomp $rootdir;
+$rootdir = abs_path($rootdir);
+my @paths;
+if ($all) {
+    @paths = git_names('ls-files', '--cached', '-z');
+} elsif ($diff) {
+    @paths = git_names('diff', '--name-only', '--diff-filter=ACMRT', '-z', 'HEAD~1', 'HEAD');
+} elsif ($index) {
+    @paths = git_names('diff', '--cached', '--name-only', '--diff-filter=ACMRT', '-z');
+} else {
+    @paths = @ARGV;
+}
+
+my %seen;
+my @files;
+for my $path (@paths) {
+    my $input = @ARGV ? $path : File::Spec->catfile($rootdir, $path);
+    my $relative = normalized_path($input);
+    die "Explicit path is missing, non-regular or outside the repository: $path\n"
+        if @ARGV && !defined $relative;
+    die "Selected maintained GPU file is missing, non-regular or outside the repository: $path\n"
+        if !@ARGV && maintained_path($path) && !defined $relative;
+    next unless defined $relative && maintained_path($relative);
+    push @files, $relative unless $seen{$relative}++;
+}
+die "No maintained GPU files selected by --all.\n" if $all && !@files;
+if ($list) {
+    print "$_\n" for @files;
+    exit 0;
+}
+if (!@files) {
+    print "No maintained GPU files selected.\n";
+    exit 0;
+}
+if ($index) {
+    for my $file (@files) {
+        my $status = system('git', '-C', $rootdir, 'diff', '--quiet', '--', $file);
+        die "Working file differs from the index: $file; check with --all or stage the intended contents.\n"
+            if $status != 0;
+    }
+}
+
+my $formatter = $ENV{CLANG_FORMAT} // 'clang-format';
+my $version = capture_command($formatter, '--version');
+print $version;
+print "Checking " . scalar(@files) . " maintained GPU files.\n";
+my $formatfile = File::Spec->catfile($rootdir, '.clang-format');
+my $failed = 0;
+for my $file (@files) {
+    print "Checking $file\n";
+    my $absolute = File::Spec->catfile($rootdir, $file);
+    my $status = system($formatter, '--dry-run', '-Werror', '--ferror-limit=1',
+        "--style=file:$formatfile", $absolute);
+    my $xml = capture_command($formatter, '--output-replacements-xml',
+        "--style=file:$formatfile", $absolute);
+    my $complete = $xml =~ /<replacements\b[^>]*\bincomplete_format=['"]false['"]/;
+    print "INCOMPLETE formatting coverage: $file\n" unless $complete;
+    if ($status != 0 || !$complete) {
+        print "FAIL $file\n";
+        $failed = 1;
+    }
+}
+exit $failed;
+
+sub capture_command {
+    my @command = @_;
+    open my $pipe, '-|', @command or die "Cannot run $command[0]: $!\n";
+    local $/;
+    my $output = <$pipe> // '';
+    close $pipe;
+    die "Command failed: $command[0]\n" if $? != 0;
+    return $output;
+}
+
+sub git_names {
+    return grep { length } split /\0/, capture_command('git', '-C', $rootdir, @_);
+}
+
+sub normalized_path {
+    my ($path) = @_;
+    my $absolute = abs_path($path);
+    return undef unless defined $absolute && -f $absolute;
+    my $relative = File::Spec->abs2rel($absolute, $rootdir);
+    return undef if File::Spec->file_name_is_absolute($relative) || $relative =~ m{^\.\.(?:/|$)};
+    return $relative;
+}
+
+sub maintained_path {
+    my ($path) = @_;
+    return $path =~ m{^gpu/}
+        && $path =~ /\.(?:c|cc|cpp|cxx|cu|cuh|h|hh|hpp|hxx|hu)(?:\.tmpl)?$/;
+}
+
+=head1 NAME
+
+git-hooks-pre-commit - read-only clang-format check for maintained GPU source
+
+=head1 SYNOPSIS
+
+  --all        Check tracked working-tree files in the maintained scope
+  --diff       Check maintained working files changed by the last commit
+  --index      Check staged maintained paths, refusing unstaged differences
+  --list       List the selected paths without invoking a formatter
+  --help       Show this help
+
+Without a mode or explicit paths, --index is selected. Explicit paths are
+resolved from the current directory. CLANG_FORMAT names one executable, not a
+shell command. Incomplete formatting reported by the formatter XML output is
+a failure even if --dry-run exits successfully. This helper never downloads a
+formatter or changes source files.
+
+=cut
