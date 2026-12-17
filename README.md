@@ -4,6 +4,7 @@ A GPU port of the openQCD lattice QCD simulation code, combining openQCD 2.4.2
 with CUDA/NVHPC modules and CPU/GPU check programs. This project is maintained
 separately from upstream openQCD.
 
+[Citation](#citation) ·
 [Releases](https://github.com/openQCDonGPU/openQCD-gpu/releases) ·
 [Issues](https://github.com/openQCDonGPU/openQCD-gpu/issues) ·
 [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
@@ -289,9 +290,16 @@ CLANG_FORMAT=clang-format-17 ./gpu/devel/utils/git-hooks-pre-commit --all
 
 ## Citation
 
-For scientific work, cite the paper describing the GPU port and the software
-version used. Use the paper and version DOI identifiers provided with the
-release, and record the release tag or commit in reproducibility information.
+The GPU port is described in
+
+> Rago, A., & Schaefer, S. (2026). *Porting openQCD to GPU architectures.*
+> arXiv:2612.26406. https://arxiv.org/abs/2612.26406
+>
+> Rago, A., & Schaefer, S. (2026). *openQCD on GPU (Version 1.0.0)*
+> [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24935531
+
+For scientific work, cite the paper above and the archived software
+version. Record the release tag or commit in reproducibility information.
 Cite the upstream openQCD publications relevant to the algorithms used as well.
 
 ## Licence
